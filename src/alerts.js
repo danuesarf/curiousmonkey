@@ -13,6 +13,7 @@ import { config, keyRules } from './config.js';
 import { pool, query, tx } from './db.js';
 import { encrypt, decrypt } from './auth/crypto.js';
 import { todoItems, TIERS as TODO_TIERS, TEAM_LABEL } from './homeApi.js';
+import { suppressedSql } from './suppressions.js';
 
 export const TRIGGERS = {
   finding: { label: 'New finding', severity: true, more: '#/findings', hint: 'A finding the analysis raised on a role or IAM user.' },
@@ -189,13 +190,13 @@ const SOURCES = {
   async finding(r) {
     const rows = (await query(`SELECT f.id, f.title, f.severity, f.created_at, r.id AS role_id, r.name AS role_name, r.kind AS role_kind, a.name AS account_name, a.environment
         FROM flags f JOIN roles r ON r.id = f.role_id JOIN cloud_accounts a ON a.id = r.account_id
-       WHERE f.status = 'open' AND r.deleted_at IS NULL AND f.created_at >= $1 AND f.severity = ANY($2) AND ${envSql(3, 5)}
+       WHERE f.status = 'open' AND r.deleted_at IS NULL AND f.created_at >= $1 AND f.severity = ANY($2) AND ${envSql(3, 5)} AND NOT ${suppressedSql('f', 'r')}
          AND NOT EXISTS (SELECT 1 FROM alert_hits h WHERE h.rule_id = $4 AND h.dedupe = 'flag:' || f.id)
        ORDER BY f.created_at LIMIT 2000`, [r.since, atLeast(r.min_severity), r.environments, r.id, r.accounts || []])).rows;
     // Google Cloud ways in (Trust map): no AWS account, so only for rules that do not pick accounts
     const g = (r.accounts || []).length ? [] : (await query(`SELECT f.id, f.title, f.severity, f.created_at, f.gcp_label, f.gcp_project, coalesce(p.environment, p.labels->>'env') AS environment
         FROM flags f LEFT JOIN LATERAL (SELECT environment, labels FROM gcp_projects WHERE project_id = f.gcp_project LIMIT 1) p ON true
-       WHERE f.gcp_subject IS NOT NULL AND f.status = 'open' AND f.created_at >= $1 AND f.severity = ANY($2)
+       WHERE f.gcp_subject IS NOT NULL AND f.status = 'open' AND f.created_at >= $1 AND f.severity = ANY($2) AND NOT ${suppressedSql('f', null)}
          AND (cardinality($3::text[]) = 0 OR coalesce(p.environment, p.labels->>'env') = ANY($3::text[]))
          AND NOT EXISTS (SELECT 1 FROM alert_hits h WHERE h.rule_id = $4 AND h.dedupe = 'flag:' || f.id)
        ORDER BY f.created_at LIMIT 2000`, [r.since, atLeast(r.min_severity), r.environments, r.id])).rows;

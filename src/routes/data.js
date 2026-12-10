@@ -21,6 +21,7 @@ import { searchEvents, eventsCsv } from '../eventsApi.js';
 import { search } from '../searchApi.js';
 import { identityHistory, historyEvent } from '../identityHistory.js';
 import { listFindings, waitingCount, decideMany, undecideMany, allowedFor, DecisionError } from '../findingsApi.js';
+import { PRESETS, RuleError, listRules, previewRule, createRule, updateRule, deleteRule } from '../suppressions.js';
 import { cached, cachedWarm, scopeKey } from '../cache.js';
 import { isEnvironment, resolveEnvironment, defaultEnvironment } from '../environments.js';
 import { recommend, latestRecommendation, approve, notifyApproved, toTerraform, loadRoleContext, Refusal } from '../recommender/index.js';
@@ -500,7 +501,7 @@ data.post('/flags/:id/decision', requirePerm('decide'), wrap(async (req, res) =>
   if (!allowed.includes(b.decision)) return res.status(400).json({ error: 'bad_decision', message: `For this finding choose one of: ${allowed.join(', ')}.` });
   await query(
     `INSERT INTO review_decisions(flag_id, role_id, decision, resources, note, decided_by, team, decided_at) VALUES ($1,$2,$3,$4,$5,$6,$7, now())
-     ON CONFLICT (flag_id) DO UPDATE SET decision=EXCLUDED.decision, resources=EXCLUDED.resources, note=EXCLUDED.note, decided_by=EXCLUDED.decided_by, team=EXCLUDED.team, decided_at=now()`,
+     ON CONFLICT (flag_id) DO UPDATE SET decision=EXCLUDED.decision, resources=EXCLUDED.resources, note=EXCLUDED.note, decided_by=EXCLUDED.decided_by, team=EXCLUDED.team, decided_at=now(), suppression_id=NULL`,
     [f.id, role.id, b.decision, b.resources || null, b.note || null, req.user.id, req.user.team]);
   await audit(req, 'flag.decide', { type: 'flag', id: f.id }, { role: role.name, category: f.category, key: f.key, decision: b.decision });
   res.json({ ok: true });
@@ -529,6 +530,30 @@ data.post('/findings/decisions/clear', requirePerm('decide'), wrap(async (req, r
   try { found = await undecideMany(req.user, req.body); } catch (e) { if (e instanceof DecisionError) return decisionError(res, e); throw e; }
   for (const f of found) await audit(req, 'flag.undecide', { type: 'flag', id: f.id }, { role: f.role_name, category: f.category, key: f.key, bulk: found.length > 1 });
   res.json({ ok: true, cleared: found.length });
+}));
+
+// ---------- suppression rules: expected roles whose findings are decided automatically ----------
+const ruleError = (res, e) => res.status(e.status).json({ error: e.code, message: e.message });
+const ruleRoute = (fn) => wrap(async (req, res) => { try { await fn(req, res); } catch (e) { if (e instanceof RuleError) return ruleError(res, e); throw e; } });
+data.get('/suppressions', requirePerm('view'), wrap(async (req, res) => { res.json({ items: await listRules(req.user), presets: PRESETS }); }));
+data.post('/suppressions/preview', requirePerm('decide'), ruleRoute(async (req, res) => { res.json(await previewRule(req.user, req.body)); }));
+data.post('/suppressions', requirePerm('decide'), ruleRoute(async (req, res) => {
+  const r = await createRule(req.user, req.body);
+  await audit(req, 'suppression.create', { type: 'finding_suppression', id: r.id }, { name: req.body.name, patterns: req.body.patterns, categories: req.body.categories, accounts: req.body.accounts, decided: r.added });
+  res.json({ ok: true, ...r });
+}));
+data.put('/suppressions/:id', requirePerm('decide'), ruleRoute(async (req, res) => {
+  const id = uuid.parse(req.params.id);
+  const r = await updateRule(req.user, id, req.body);
+  await audit(req, 'suppression.update', { type: 'finding_suppression', id }, { before: { name: r.before.name, patterns: r.before.patterns, categories: r.before.categories, accounts: r.before.accounts, enabled: r.before.enabled },
+    after: { name: req.body.name, patterns: req.body.patterns, categories: req.body.categories, accounts: req.body.accounts, enabled: req.body.enabled }, added: r.added, removed: r.removed });
+  res.json({ ok: true, added: r.added, removed: r.removed });
+}));
+data.delete('/suppressions/:id', requirePerm('decide'), ruleRoute(async (req, res) => {
+  const id = uuid.parse(req.params.id);
+  const r = await deleteRule(req.user, id);
+  await audit(req, 'suppression.delete', { type: 'finding_suppression', id }, { name: r.rule.name, patterns: r.rule.patterns, undecided: r.removed });
+  res.json({ ok: true, removed: r.removed });
 }));
 
 // ---------- recommendations ----------

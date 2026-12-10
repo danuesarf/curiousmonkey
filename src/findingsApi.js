@@ -36,9 +36,10 @@ function whereFor(user, q, params, skip = null) {
   if (q.cloud === 'gcp') where.push('f.gcp_subject IS NOT NULL');
   if (q.who === 'roles') where.push("(f.gcp_subject IS NOT NULL OR r.kind <> 'iam-user')");
   if (q.who === 'users') where.push("r.kind = 'iam-user'");
-  const state = ['decided', 'all'].includes(q.state) ? q.state : 'open';
+  const state = ['decided', 'suppressed', 'all'].includes(q.state) ? q.state : 'open';
   if (state === 'open') where.push('d.id IS NULL');
-  if (state === 'decided') where.push('d.id IS NOT NULL');
+  if (state === 'decided') where.push('d.id IS NOT NULL AND d.suppression_id IS NULL');
+  if (state === 'suppressed') where.push('d.suppression_id IS NOT NULL');
   // "Mine": what the member's review team signs off, including roles both teams must review
   if (q.mine === '1' && user.team) add('(r.reviewer_team = ? OR r.requires_both)', user.team);
   if (q.q) {
@@ -72,9 +73,10 @@ export async function listFindings(user, q) {
              r.id AS role_id, coalesce(r.name, f.gcp_label) AS role_name, coalesce(r.kind, 'gcp') AS role_kind, coalesce(r.risk, gp.risk) AS role_risk, r.reviewer_team, r.requires_both,
              coalesce(a.id::text, 'gcp:' || f.gcp_project) AS account_id, coalesce(a.name, f.gcp_project) AS account_name, coalesce(a.account_id, f.gcp_project) AS aws_account_id,
              coalesce(a.environment, gp.environment) AS environment, CASE WHEN f.gcp_subject IS NULL THEN 'aws' ELSE 'gcp' END AS cloud, f.gcp_subject, gp.id AS gcp_principal_id,
-             d.decision, d.note, d.resources AS decided_resources, d.decided_at, d.team AS decided_team, u.name AS decided_by,
+             d.decision, d.note, d.resources AS decided_resources, d.decided_at, d.team AS decided_team, coalesce(u.name, 'rule: ' || sup.name) AS decided_by,
+             d.suppression_id, sup.name AS suppressed_by,
              count(*) OVER()::int AS total
-        FROM ${FROM} LEFT JOIN users u ON u.id = d.decided_by
+        FROM ${FROM} LEFT JOIN users u ON u.id = d.decided_by LEFT JOIN finding_suppressions sup ON sup.id = d.suppression_id
         -- the Google Cloud identity a finding is about, for its link (ids change at each scan; the member does not)
         LEFT JOIN LATERAL (SELECT p.id, p.risk, coalesce(pr.environment, pr.labels->>'env') AS environment FROM gcp_principals p LEFT JOIN gcp_projects pr ON pr.project_id = f.gcp_project
                             WHERE f.gcp_subject LIKE 'gcp:serviceAccount:%' AND p.member = substring(f.gcp_subject from 5) LIMIT 1) gp ON true
@@ -82,7 +84,8 @@ export async function listFindings(user, q) {
     query(`SELECT f.severity AS k, count(*)::int n FROM ${FROM} WHERE ${whereFor(user, q, sp, 'severity')} GROUP BY 1`, sp),
     query(`SELECT f.category AS k, count(*)::int n FROM ${FROM} WHERE ${whereFor(user, q, cp, 'category')} GROUP BY 1 ORDER BY 2 DESC`, cp),
     // the same scope with no filters: what the page title says is waiting overall
-    query(`SELECT count(*) FILTER (WHERE d.id IS NULL)::int open, count(*) FILTER (WHERE d.id IS NULL AND f.severity = 'high')::int high
+    query(`SELECT count(*) FILTER (WHERE d.id IS NULL)::int open, count(*) FILTER (WHERE d.id IS NULL AND f.severity = 'high')::int high,
+                    count(*) FILTER (WHERE d.suppression_id IS NOT NULL)::int suppressed
              FROM ${FROM} WHERE f.status = 'open' AND ${LIVE} AND ${scopeSql(user, 'r.account_id', tp)}`, tp),
   ]);
   return {
@@ -138,7 +141,7 @@ export async function decideMany(user, body) {
       `INSERT INTO review_decisions(flag_id, role_id, decision, resources, note, decided_by, team, decided_at)
        SELECT x.flag_id, x.role_id, $3, $4, $5, $6, $7, now() FROM unnest($1::uuid[], $2::uuid[]) AS x(flag_id, role_id)
        ON CONFLICT (flag_id) DO UPDATE SET decision=EXCLUDED.decision, resources=EXCLUDED.resources, note=EXCLUDED.note,
-         decided_by=EXCLUDED.decided_by, team=EXCLUDED.team, decided_at=now()`,
+         decided_by=EXCLUDED.decided_by, team=EXCLUDED.team, decided_at=now(), suppression_id=NULL`,
       [seen.map((f) => f.id), seen.map((f) => f.role_id), b.decision, b.resources?.length ? b.resources : null, b.note || null, user.id, user.team ?? null]);
     return { decision: b.decision, flags: seen };
   });

@@ -1,6 +1,6 @@
 // Review · Findings: every open finding across roles and IAM users, decided one at a time or many at once,
 // without leaving the list. The finding card is shared with the role page's Findings tab.
-import { h, get, post, api, num, ago, toast, KIND, TEAM, loadEnvironments, tile, pager, searchBox, accountPicker, syncUrl, urlSet } from '../lib.js';
+import { h, get, post, api, num, ago, toast, KIND, TEAM, loadEnvironments, tile, pager, searchBox, accountPicker, syncUrl, urlSet, modal, debounced } from '../lib.js';
 import { session } from '../main.js';
 
 export const CAT = { 'data-event': 'Data events', 'authorization-only': 'Not logged', 'not-logged': 'Not logged', 'before-window': 'Before window', 'service-unknown': 'Service used', 'unmapped-event': 'Unmapped events', wildcard: 'Wildcard', 'external-principal': 'Unexpected principal', 'trust-wildcard': 'Trust policy', trust: 'Trust policy', custom: 'Custom control', rule: 'Policy rule', 'role-idle': 'Idle role' };
@@ -15,7 +15,7 @@ const canDecide = () => session.user.permissions.includes('decide');
  * One finding with its evidence and decision buttons. A decision updates the card in place (no page reload) and then
  * calls `onDecided(f)`. `f.actions` may be cut short by the list API; `f.action_count` then says how many there are.
  */
-export function findingCard(f, { onDecided, onIdentify, head } = {}) {
+export function findingCard(f, { onDecided, onIdentify, head, onSuppress } = {}) {
   let el;
   const draw = () => {
     const opts = optionsFor(f.category), isAct = ACTION_CATS.has(f.category);
@@ -38,7 +38,8 @@ export function findingCard(f, { onDecided, onIdentify, head } = {}) {
     return h('article', { class: `finding ${f.severity}` },
       head,
       h('div', { class: 'row' }, h('span', { class: 'badge b-neutral' }, CAT[f.category] || f.category), h('span', { class: `badge b-${f.severity}` }, f.severity), h('h3', null, f.title),
-        f.decision && h('span', { class: 'badge b-green' }, `${DECIDED[f.decision] || f.decision} by ${f.decided_by || 'someone'}`)),
+        f.decision && !f.suppression_id && h('span', { class: 'badge b-green' }, `${DECIDED[f.decision] || f.decision} by ${f.decided_by || 'someone'}`),
+        f.suppression_id && h('span', { class: 'badge b-neutral', title: f.note || '' }, `Suppressed by rule: ${f.suppressed_by || 'a rule'}`)),
       h('p', null, f.reason), f.evidence && h('p', { class: 'small muted' }, f.evidence),
       f.actions.length > 0 && h('div', { class: 'acts' }, f.actions.slice(0, 40).map((a) => h('code', null, a)), actionCount > 40 && h('span', { class: 'small muted' }, `+${actionCount - 40} more`)),
       f.resources.length > 0 && h('p', { class: 'small mono muted' }, `Granted on: ${f.resources.slice(0, 4).join(', ')}${resourceCount > 4 ? '…' : ''}`),
@@ -48,7 +49,9 @@ export function findingCard(f, { onDecided, onIdentify, head } = {}) {
       (f.category === 'trust' || f.category === 'trust-wildcard') && (f.role_id || f.gcp_subject) && h('div', { class: 'row' }, h('a', { class: 'btn sm', href: `#/trust?q=${encodeURIComponent(`roleid:${f.role_id || f.gcp_subject}`)}&tab=ways` }, 'Show on the Trust map')),
       canDecide() && h('div', { class: 'stack' }, isAct && res, note,
         h('div', { class: 'row' }, opts.map(([v, l], i) => { const b = h('button', { class: `btn sm${f.decision === v ? ' primary' : ''}`, title: `Key ${i + 1}` }, l); b.addEventListener('click', () => choose(v, b)); return b; }),
-          f.decision && h('button', { class: 'btn sm', onClick: clearIt }, 'Clear decision'))));
+          f.decision && !f.suppression_id && h('button', { class: 'btn sm', onClick: clearIt }, 'Clear decision'),
+          onSuppress && !f.suppression_id && h('button', { class: 'btn sm ghost', title: 'Decide this kind of finding on roles named like this automatically, now and when new ones appear', onClick: () => onSuppress(f) }, 'Suppress roles like this…')),
+        f.suppression_id && h('p', { class: 'tiny muted', style: 'margin:0' }, 'Decided automatically by a suppression rule. A decision you make here replaces it; to stop it, change or delete the rule (Suppression rules, at the top of Findings).')));
   };
   const redraw = () => { const next = draw(); el.replaceWith(next); el = next; };
   el = draw();
@@ -58,7 +61,7 @@ export function findingCard(f, { onDecided, onIdentify, head } = {}) {
 // ---------- the inbox ----------
 const DEFAULT = { q: '', control: '', severity: new Set(), category: '', accounts: new Set(), who: 'all', state: 'open', mine: false, sort: 'severity', page: 1 };
 const SIZE = 50;
-const STATES = [['open', 'Needs a decision'], ['decided', 'Decided'], ['all', 'All open findings']];
+const STATES = [['open', 'Needs a decision'], ['decided', 'Decided'], ['suppressed', 'Suppressed by a rule'], ['all', 'All open findings']];
 const SORTS = [['severity', 'Most severe first'], ['role', 'By role'], ['newest', 'Newest first']];
 
 export async function findingsPage(ctx) {
@@ -133,7 +136,7 @@ export async function findingsPage(ctx) {
     const s = data.severity, sevTile = (k, label) => tile(label, num(s[k] || 0), f.severity.has(k) ? 'filtered · click to clear' : 'click to filter',
       { pressed: f.severity.has(k), bad: k === 'high' && s.high > 0, onClick: () => { f.severity.has(k) ? f.severity.delete(k) : f.severity.add(k); f.page = 1; load(); } });
     tiles.replaceChildren(sevTile('high', 'High'), sevTile('medium', 'Medium'), sevTile('low', 'Low'));
-    waiting.textContent = `${num(data.waiting.open)} waiting · ${num(data.waiting.high)} high`;
+    waiting.textContent = `${num(data.waiting.open)} waiting · ${num(data.waiting.high)} high${data.waiting.suppressed ? ` · ${num(data.waiting.suppressed)} suppressed` : ''}`;
     const cats = data.categories;
     catSel.replaceChildren(h('option', { value: '' }, 'Every type'), ...cats.map((c) => h('option', { value: c.category, selected: f.category === c.category }, `${CAT[c.category] || c.category} (${num(c.n)})`)),
       f.category && !cats.some((c) => c.category === f.category) ? h('option', { value: f.category, selected: true }, `${CAT[f.category] || f.category} (0)`) : null);
@@ -144,6 +147,7 @@ export async function findingsPage(ctx) {
     if (!accounts.length) return 'No accounts yet. Connect one to start.';
     const filtered = f.q || f.severity.size || f.category || f.accounts.size || f.who !== 'all' || f.mine;
     if (f.state === 'open' && !filtered) return 'Nothing waiting for a decision. Every open finding has one.';
+    if (f.state === 'suppressed' && !filtered) return 'No finding is suppressed. Add a rule under Suppression rules, for roles that are meant to look the way they do (AWS Control Tower, StackSets).';
     return 'No findings match these filters.';
   };
 
@@ -189,6 +193,7 @@ export async function findingsPage(ctx) {
       head,
       onDecided: () => { ctx.refreshStatus(); load({ keep: true }); },
       onIdentify: x.category === 'unmapped-event' ? () => { location.hash = `${href}?identify=`; } : null,
+      onSuppress: canDecide() ? (y) => ruleDialog({ accounts, from: y, onSaved: afterRules }) : null,
     }), h('p', { class: 'tiny muted' }, h('a', { href }, gcp ? (x.gcp_principal_id ? 'Open the service account' : 'The project\'s identities') : x.role_kind === 'iam-user' ? 'Open the user' : 'Open the role'), gcp ? ' for its permissions and who can become it.' : ' for activity, permissions and policies.'));
   }
 
@@ -228,6 +233,9 @@ export async function findingsPage(ctx) {
     catch (e) { toast(e.message, true); }
   }
 
+  const afterRules = () => { ctx.refreshStatus(); load({ keep: true }); };
+  const rulesBtn = h('button', { class: 'btn sm', type: 'button', onClick: () => rulesPanel({ accounts, onChanged: afterRules }) }, 'Suppression rules');
+
   function setActive(i, scroll = false) {
     if (!data.items.length) return;
     active = Math.max(0, Math.min(i, data.items.length - 1));
@@ -265,7 +273,7 @@ export async function findingsPage(ctx) {
   return h('div', { class: 'stack-lg' },
     h('header', { class: 'head' }, h('div', null, h('div', { class: 'eyebrow' }, 'REVIEW · FINDINGS'), h('h1', null, 'Findings'),
       h('p', { class: 'small muted' }, 'Every open finding on the roles and IAM users you can see. Decide here without opening each role.')),
-      h('div', { class: 'stack', style: 'align-items:flex-end;gap:8px' }, waiting, viewSwitch('findings'))),
+      h('div', { class: 'stack', style: 'align-items:flex-end;gap:8px' }, waiting, h('div', { class: 'row', style: 'gap:8px' }, rulesBtn, viewSwitch('findings')))),
     tiles,
     h('section', { class: 'card' },
       h('div', { class: 'filters' }, search, ctlChip, catSel, picker.el, mineBox, select('Identities', [['all', 'Roles and IAM users'], ['roles', 'Roles'], ['users', 'IAM users']], 'who'),
@@ -274,6 +282,120 @@ export async function findingsPage(ctx) {
       h('div', { class: 'inbox' }, listEl, detail)),
     h('p', { class: 'tiny muted' }, h('kbd', null, 'j'), ' ', h('kbd', null, 'k'), ' move · ', h('kbd', null, 'x'), ' select · ', h('kbd', null, '1'), '–', h('kbd', null, '3'), ' decide the selected (or the open) finding · ',
       h('kbd', null, 'Esc'), ' unselect · ', h('kbd', null, '/'), ' search'));
+}
+
+// ---------- suppression rules ----------
+// Roles that are meant to look the way they do (AWS Control Tower's execution role holds AdministratorAccess by design):
+// a rule decides their findings automatically, now and when new ones appear. Accept, or Keep for a finding about one
+// action. A person's decision is never replaced.
+const KINDS = Object.entries(CAT).filter(([k]) => !['trust-wildcard', 'authorization-only'].includes(k));
+const splitPatterns = (v) => [...new Set(String(v).split(/[\s,]+/).map((x) => x.trim()).filter(Boolean))];
+const inAYear = () => new Date(Date.now() + 365 * 864e5).toISOString().slice(0, 10);
+
+/** Create or edit a rule. `from`: a finding to start from (its role name and kind); `preset`: a built-in suggestion. */
+function ruleDialog({ accounts, rule = null, from = null, preset = null, onSaved }) {
+  const scoped = !!session.user.scope_accounts;
+  const name = h('input', { class: 'input', value: rule?.name || preset?.name || (from ? `Expected: ${from.role_name}` : ''), 'aria-label': 'Name' });
+  const patterns = h('textarea', { class: 'input', rows: 3, 'aria-label': 'Role names', placeholder: 'AWSControlTower*\naws-controltower-*' },
+    (rule?.patterns || preset?.patterns || (from ? [from.role_name] : [])).join('\n'));
+  const kinds = new Set(rule?.categories || (from ? [from.category === 'authorization-only' ? 'not-logged' : from.category] : []));
+  const allKinds = h('input', { type: 'checkbox', checked: !kinds.size });
+  // "Not logged" covers both of its kinds (not-logged and authorization-only)
+  const setKind = (k, on) => { for (const x of k === 'not-logged' ? ['not-logged', 'authorization-only'] : [k]) on ? kinds.add(x) : kinds.delete(x); };
+  const boxes = KINDS.map(([k, l]) => { const cb = h('input', { type: 'checkbox', checked: kinds.has(k), disabled: !kinds.size });
+    cb.addEventListener('change', () => { setKind(k, cb.checked); refresh(); });
+    return [k, cb, h('label', { class: 'sup-check small' }, cb, l)]; });
+  const kindBoxes = boxes.map((x) => x[2]);
+  allKinds.addEventListener('change', () => {
+    kinds.clear();
+    for (const [k, cb] of boxes) { cb.disabled = allKinds.checked; if (!allKinds.checked && cb.checked) setKind(k, true); }
+    refresh();
+  });
+  if (kinds.has('not-logged')) kinds.add('authorization-only');
+  const picked = new Set(rule?.accounts || (scoped && from?.account_id && !String(from.account_id).startsWith('gcp:') ? [from.account_id] : []));
+  const picker = accountPicker({ accounts, selected: picked, onChange: () => refresh() });
+  const note = h('textarea', { class: 'input', rows: 2, 'aria-label': 'Why', placeholder: 'Why these roles are expected, for the record' }, rule?.note || preset?.note || '');
+  const reviewBy = h('input', { class: 'input', type: 'date', value: rule ? rule.reviewBy || '' : inAYear(), 'aria-label': 'Review by' });
+  const enabled = h('input', { type: 'checkbox', checked: rule ? rule.enabled : true });
+  const preview = h('p', { class: 'small', style: 'margin:0' }, '…');
+  const err = h('p', { class: 'small tm-bad', hidden: true });
+  const body = () => ({ name: name.value.trim(), patterns: splitPatterns(patterns.value), categories: [...kinds], accounts: [...picked], note: note.value.trim(),
+    reviewBy: reviewBy.value || null, enabled: enabled.checked, preset: preset?.id || rule?.preset || null });
+  const refresh = debounced(async () => {
+    const b = body();
+    if (!b.patterns.length) { preview.textContent = 'Name at least one role.'; return; }
+    try {
+      const r = await post('/suppressions/preview', { ...b, name: b.name || 'preview', note: b.note.length >= 3 ? b.note : 'preview' });
+      preview.replaceChildren(h('b', null, `${num(r.findings)} open finding${r.findings === 1 ? '' : 's'}`), ` on ${num(r.roles)} role name${r.roles === 1 ? '' : 's'}`,
+        r.already ? `; ${num(r.already)} already decided by someone stay as they are` : '', r.examples?.length ? h('span', { class: 'tiny muted' }, ` · ${r.examples.join(', ')}${r.roles > r.examples.length ? '…' : ''}`) : '');
+    } catch (x) { preview.textContent = x.message; }
+  }, 300);
+  for (const el of [patterns]) el.addEventListener('input', refresh);
+  const save = h('button', { class: 'btn primary', onClick: async () => {
+    const b = body();
+    if (!b.name || !b.patterns.length || b.note.length < 3) { err.hidden = false; err.textContent = 'Give it a name, at least one role name and why.'; return; }
+    save.disabled = true;
+    try {
+      const r = rule ? await api('PUT', `/suppressions/${rule.id}`, b) : await post('/suppressions', b);
+      bg.remove(); picker.destroy();
+      toast(rule ? `Rule saved: ${num(r.added)} decided, ${num(r.removed)} back in the inbox` : `Rule added: ${num(r.added)} finding${r.added === 1 ? '' : 's'} decided`);
+      onSaved?.();
+    } catch (x) { save.disabled = false; err.hidden = false; err.textContent = x.message; }
+  } }, rule ? 'Save' : 'Add the rule');
+  const field = (label, el, hint) => h('label', { class: 'field' }, h('span', null, label), el, hint && h('span', { class: 'tiny muted' }, hint));
+  const bg = modal(rule ? `Suppression rule: ${rule.name}` : 'New suppression rule', h('div', { class: 'stack' },
+    h('p', { class: 'small muted', style: 'margin:0' }, 'Findings on these roles are decided automatically (Accept, or Keep for a finding about one action), now and whenever new ones appear. A decision someone made stays. Deleting or narrowing the rule puts its findings back in the inbox.'),
+    field('Name', name),
+    field('Role names', patterns, 'One per line. * and ? are wildcards; case is ignored. Google Cloud: the service account or label.'),
+    h('div', { class: 'field' }, h('span', null, 'Kinds of finding'), h('label', { class: 'sup-check small' }, allKinds, 'Every kind'),
+      h('div', { class: 'sup-kinds' }, kindBoxes)),
+    h('div', { class: 'field' }, h('span', null, scoped ? 'Accounts (required)' : 'Accounts'), picker.el, picker.chips, h('span', { class: 'tiny muted' }, scoped ? 'You can only suppress in accounts you look after.' : 'None picked: every account.')),
+    field('Why', note),
+    h('div', { class: 'row', style: 'gap:16px;align-items:flex-end' }, field('Look again by', reviewBy, 'Past this day the rule stops until renewed.'), h('label', { class: 'sup-check small' }, enabled, 'On')),
+    h('div', { class: 'sup-preview' }, h('span', { class: 'tiny muted' }, 'WOULD COVER '), preview), err),
+  h('div', { class: 'actions' }, h('span', { class: 'grow' }), h('button', { class: 'btn', onClick: () => { bg.remove(); picker.destroy(); } }, 'Cancel'), save));
+  name.focus();
+  refresh();
+  return bg;
+}
+
+/** Every rule, with what it covers, and the built-in suggestions not added yet. */
+async function rulesPanel({ accounts, onChanged }) {
+  const box = h('div', { class: 'stack' }, h('p', { class: 'small muted' }, 'Loading…'));
+  const bg = modal('Suppression rules', box);
+  const can = session.user.permissions.includes('decide');
+  const changed = () => { draw(); onChanged?.(); };
+  async function draw() {
+    let r;
+    try { r = await get('/suppressions'); } catch (x) { box.replaceChildren(h('p', { class: 'small tm-bad' }, x.message)); return; }
+    const used = new Set(r.items.map((x) => x.preset).filter(Boolean));
+    const kindText = (c) => (c.length ? [...new Set(c.filter((k) => k !== 'authorization-only').map((k) => CAT[k] || k))].join(', ') : 'every kind');
+    const acctText = (a) => (a.length ? `${a.length === 1 ? accounts.find((x) => x.id === a[0])?.name || '1 account' : `${a.length} accounts`}` : 'every account');
+    const rows = r.items.map((x) => h('div', { class: 'sup-rule' },
+      h('div', { class: 'grow' }, h('div', { class: 'row', style: 'gap:8px' }, h('b', null, x.name), !x.enabled ? h('span', { class: 'badge b-neutral' }, 'off') : !x.live ? h('span', { class: 'badge b-medium' }, 'review date passed') : null),
+        h('div', { class: 'mono tiny' }, x.patterns.join('  ')),
+        h('div', { class: 'tiny muted' }, `${kindText(x.categories)} · ${acctText(x.accounts)} · ${num(x.covers)} decided${x.reviewBy ? ` · look again by ${x.reviewBy}` : ''} · ${x.createdBy || 'someone'}, ${ago(x.createdAt)}`),
+        h('div', { class: 'tiny muted' }, x.note)),
+      can && h('div', { class: 'row', style: 'gap:6px;align-self:flex-start' },
+        h('a', { class: 'btn xs', href: `#/findings?state=suppressed&q=${encodeURIComponent(x.patterns[0].replace(/[*?].*$/, ''))}`, onClick: () => bg.remove() }, 'Its findings'),
+        h('button', { class: 'btn xs', onClick: () => ruleDialog({ accounts, rule: x, onSaved: changed }) }, 'Edit'),
+        h('button', { class: 'btn xs ghost', onClick: async () => {
+          if (!confirmText(x)) return;
+          try { const d = await api('DELETE', `/suppressions/${x.id}`); toast(`Rule deleted: ${num(d.removed)} finding${d.removed === 1 ? '' : 's'} back in the inbox`); changed(); } catch (e) { toast(e.message, true); }
+        } }, 'Delete'))));
+    const presets = r.presets.filter((p) => !used.has(p.id));
+    box.replaceChildren(
+      h('p', { class: 'small muted', style: 'margin:0' }, 'For roles that are meant to look the way they do. Their findings are decided automatically and leave the inbox, Home and the Trust map\'s "Needs attention"; they stay listed under Suppressed by a rule.'),
+      rows.length ? h('div', { class: 'stack', style: 'gap:0' }, rows) : h('p', { class: 'small' }, 'No rules yet.'),
+      can && presets.length > 0 && h('div', { class: 'stack', style: 'gap:6px' }, h('div', { class: 'tm2-cap' }, 'SUGGESTED'),
+        presets.map((p) => h('div', { class: 'sup-rule' }, h('div', { class: 'grow' }, h('b', null, p.name), h('div', { class: 'mono tiny' }, p.patterns.join('  ')), h('div', { class: 'tiny muted' }, p.note)),
+          h('button', { class: 'btn xs primary', style: 'align-self:flex-start', onClick: () => ruleDialog({ accounts, preset: p, onSaved: changed }) }, 'Add…')))),
+      can && h('div', { class: 'row' }, h('button', { class: 'btn sm', onClick: () => ruleDialog({ accounts, onSaved: changed }) }, 'New rule…')));
+  }
+  // a real dialog would stack a modal on a modal; a native confirm is enough for a delete that can be added back
+  const confirmText = (x) => window.confirm(`Delete "${x.name}"? Its ${x.covers} decided finding${x.covers === 1 ? '' : 's'} go back to the inbox.`);
+  draw();
+  return bg;
 }
 
 // ---------- drafts waiting for approval ----------

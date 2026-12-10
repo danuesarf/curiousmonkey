@@ -4,6 +4,7 @@ import { usageTick } from './gcp/usage.js';
 import { analyzeUsage } from './gcp/usageAnalysis.js';
 import { alertsTick } from './alerts.js';
 import { trustTick, pruneCallers } from './trustSync.js';
+import { suppressTick } from './suppressions.js';
 import { policyTick } from './policySync.js';
 import { resourceTick } from './resourceSync.js';
 import { networkTick, analyzeAndFile } from './network/sync.js';
@@ -230,6 +231,11 @@ export async function startWorker({ concurrency = Number(process.env.WORKER_CONC
   const trustRun = () => { if (trusting || stop.stopped) return; trusting = true;
     trustTick({ log }).catch((e) => log('error', 'trust findings failed', { error: e.message })).finally(() => { trusting = false; }); };
   timers.push(setInterval(trustRun, 60_000), setTimeout(trustRun, 15_000));
+  // suppression rules: findings that appeared since are decided by their rule; expired rules let theirs go
+  let suppressing = false;
+  const suppressRun = () => { if (suppressing || stop.stopped) return; suppressing = true;
+    suppressTick({ log }).catch((e) => log('error', 'suppression rules failed', { error: e.message })).finally(() => { suppressing = false; }); };
+  timers.push(setInterval(suppressRun, 60_000), setTimeout(suppressRun, 20_000));
   // Manage policy: custom controls filed as findings; after a built-in control changes, every account analysed again
   let policing = false;
   const policyRun = () => { if (policing || stop.stopped) return; policing = true;
