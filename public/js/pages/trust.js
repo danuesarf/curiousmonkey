@@ -541,10 +541,10 @@ export async function trustPage(ctx) {
     const open = (s) => { if (s.node && known(s.node)) pick(s.node); else changeTerms([...S.terms, ...parse(s.query)]); };
     view.replaceChildren(h('section', { class: 'card' },
       h('div', { class: 'card-h' }, h('div', null, h('h2', null, 'Where it comes from'), h('p', { class: 'small muted', style: 'margin:2px 0 0' }, 'Every source, inside your accounts too. Pick one for its details; one with no box on the map filters to it.'))),
-      rows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'tbl tm2-src' },
+      rows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'tbl tm2-srctbl' },
         h('thead', null, h('tr', null, th('source', 'Source'), th('worst', 'Worst'), th('roles', 'Roles'), th('accounts', 'Accounts'), th('high', 'High-risk roles'), th('admin', 'Administers'), h('th', null, 'Findings'), th('sessions', 'Sessions'), th('first', 'First seen'), th('used', 'Last sign-in'))),
         h('tbody', null, rows.map((s) => h('tr', { class: S.sel && s.node === S.sel ? 'tm2-row-sel' : null },
-          h('td', null, h('button', { type: 'button', class: 'link-btn tm2-srcname', onClick: () => open(s) }, s.label), h('span', { class: `src-tag g-${s.group}`, style: 'margin-left:8px' }, s.pkind === 'eks' ? 'EKS' : SHORT[s.group] || s.group),
+          h('td', { class: 'tm2-srccell' }, h('div', { class: 'tm2-srcline' }, h('button', { type: 'button', class: 'link-btn tm2-srcname', onClick: () => open(s) }, s.label), h('span', { class: `src-tag g-${s.group}` }, s.pkind === 'eks' ? 'EKS' : SHORT[s.group] || s.group)),
             s.named?.owner && h('div', { class: 'tiny muted' }, `owner: ${s.named.owner}`), s.named?.vendor && !s.named.owner && h('div', { class: 'tiny muted' }, 'known vendor')),
           h('td', null, sevBadge(s.worst) || h('span', { class: 'muted small' }, '—')), h('td', { class: 'num' }, num(s.roles)), h('td', { class: 'num' }, num(s.accounts)),
           h('td', { class: 'num' }, s.highRiskRoles ? h('b', null, num(s.highRiskRoles)) : '—'), h('td', { class: 'num', title: 'Accounts where it reaches an administrator role' }, s.adminAccounts ? h('b', null, plural(s.adminAccounts, 'account')) : '—'),
@@ -600,19 +600,22 @@ export async function trustPage(ctx) {
     } catch (err) { toast(err.message, true); }
   }
   const FIND_TITLE = (id) => m.findings?.[id] || id;
-  function decisionsBox(e) {
-    if (!e.flags?.length) return null;
-    return h('div', null, h('div', { class: 'tm2-cap' }, 'REVIEW'),
-      ...e.flags.map((f) => h('div', { class: 'tm2-decide' },
-        h('span', { class: 'small' }, FIND_TITLE(f.finding)),
-        f.decision ? h('span', { class: `tm2-chip ${f.decision === 'accept' ? 'ok' : 'warn'}`, title: [f.note, f.by, f.at && ago(f.at)].filter(Boolean).join(' · ') }, DECISION[f.decision] || f.decision) : null,
-        !f.id ? h('span', { class: 'tiny muted' }, 'in the Findings inbox within a minute')
-          : canDecide() ? h('span', { class: 'row', style: 'gap:4px' },
-            f.decision !== 'accept' && h('button', { type: 'button', class: 'btn xs', onClick: () => decide(f, 'accept') }, 'Accept'),
-            f.decision !== 'investigate' && h('button', { type: 'button', class: 'btn xs', onClick: () => decide(f, 'investigate') }, 'Investigate'),
-            f.decision && h('button', { type: 'button', class: 'btn xs ghost', onClick: () => decide(f, null) }, 'Clear'))
-          : null)),
-      h('a', { class: 'tiny', href: `#/findings?category=trust&q=${encodeURIComponent(e.role)}` }, 'In the Findings inbox →'));
+  /** Each finding once: what it is, then its decision and the buttons to decide it. */
+  function findingsBox(e) {
+    const flagOf = new Map((e.flags || []).map((f) => [f.finding, f]));
+    const extra = (e.flags || []).filter((f) => !e.findings.some((x) => x.id === f.finding));
+    const decideRow = (f) => h('div', { class: 'tm2-decide' },
+      f.decision ? h('span', { class: `tm2-chip ${f.decision === 'accept' ? 'ok' : 'warn'}`, title: [f.note, f.by, f.at && ago(f.at)].filter(Boolean).join(' · ') }, DECISION[f.decision] || f.decision)
+        : f.id ? h('span', { class: 'tiny muted' }, 'Not decided') : null,
+      !f.id ? h('span', { class: 'tiny muted' }, 'in the Findings inbox within a minute')
+        : canDecide() ? [f.decision !== 'accept' && h('button', { type: 'button', class: 'btn xs', onClick: () => decide(f, 'accept') }, 'Accept'),
+          f.decision !== 'investigate' && h('button', { type: 'button', class: 'btn xs', onClick: () => decide(f, 'investigate') }, 'Investigate'),
+          f.decision && h('button', { type: 'button', class: 'btn xs ghost', onClick: () => decide(f, null) }, 'Clear')] : null);
+    return h('div', null, h('div', { class: 'tm2-cap' }, 'FINDINGS'),
+      e.findings.length ? e.findings.map((f) => h('div', { class: 'tm2-fdetail' }, sevBadge(f.severity), h('div', null, h('b', null, f.title), f.detail && h('div', { class: 'small muted' }, f.detail),
+        flagOf.has(f.id) ? decideRow(flagOf.get(f.id)) : null))) : h('p', { class: 'small muted' }, 'Nothing to flag.'),
+      ...extra.map((f) => h('div', { class: 'tm2-fdetail' }, h('div', null, h('b', null, FIND_TITLE(f.finding)), decideRow(f)))),
+      e.flags?.length ? h('a', { class: 'tiny', href: `#/findings?category=trust&q=${encodeURIComponent(e.role)}` }, 'In the Findings inbox →') : null);
   }
   /** "Mark as expected…": who it comes from is fixed; which roles, accounts and findings it covers, why, and until when. */
   async function expectDialog({ source, sourceLabel, roles = '*', accounts = [], ways: given = null, sel = null }) {
@@ -745,27 +748,27 @@ export async function trustPage(ctx) {
             ((t) => h('span', { class: 'mono tiny muted tm-ell', title: t }, t))(e.named ? `${e.principalAccount || e.source} · ${e.principal}` : e.principal)),
           h('span', { class: 'tm2-c-guard' }, e.conditions.length ? [...g.map((t) => h('span', { class: 'tm2-guard' }, t)), g.length < e.conditions.length ? h('span', { class: 'tiny muted' }, `+${e.conditions.length - g.length}`) : null]
             : e.group === 'service' ? h('span', { class: 'tiny muted' }, '—') : h('span', { class: 'tiny tm2-none' }, 'no conditions')),
-          h('span', { class: 'tm2-c-find' }, findings.length ? findings.map((f) => h('span', { class: 'tm2-find' }, sevBadge(f.severity), h('span', null, f.title))) : h('span', { class: 'tiny muted' }, 'nothing to flag')),
+          h('span', { class: 'tm2-c-find' }, findings.length ? [...findings.slice(0, 2).map((f) => h('span', { class: 'tm2-find' }, sevBadge(f.severity), h('span', null, f.title))),
+            findings.length > 2 ? h('span', { class: 'tiny muted' }, `+${findings.length - 2} more`) : null] : h('span', { class: 'tiny muted' }, 'nothing to flag')),
           h('span', { class: 'tm2-c-used tiny' }, e.sessions ? [h('b', null, num(e.sessions)), ` sessions · ${ago(e.lastSeen)}`] : e.lastUsed ? `IAM: used ${ago(e.lastUsed.at)}` : h('span', { class: 'muted' }, e.group === 'service' ? '—' : 'never used')),
           h('span', { class: 'tm2-c-risk' }, e.risk ? h('span', { class: `badge b-${String(e.risk).toLowerCase()}`, title: 'Risk of the role it leads to' }, e.risk) : null,
             e.admin ? h('span', { class: 'tm2-chip bad', title: `The role can do ${num(e.granted)} things: an administrator` }, 'ADMIN') : null)),
         open && h('div', { class: 'tm2-way-more' },
-          h('div', null, h('div', { class: 'tm2-cap' }, 'CONDITIONS'), e.conditions.length ? e.conditions.map((c) => h('code', { class: 'cond-line' }, c)) : h('p', { class: 'small muted' }, 'None: the principal alone is enough.')),
-          h('div', null, h('div', { class: 'tm2-cap' }, 'FINDINGS'), e.findings.length ? e.findings.map((f) => h('div', { class: 'tm2-fdetail' }, sevBadge(f.severity), h('div', null, h('b', null, f.title), f.detail && h('div', { class: 'small muted' }, f.detail)))) : h('p', { class: 'small muted' }, 'Nothing to flag.')),
+          h('div', null, h('div', { class: 'tm2-cap' }, 'CONDITIONS'), e.conditions.length ? e.conditions.map((c) => h('code', { class: 'cond-line' }, c)) : h('p', { class: 'small muted' }, 'None: the principal alone is enough.'),
+            h('div', { class: 'tm2-cap', style: 'margin-top:10px' }, 'ACTIONS ALLOWED'), h('code', { class: 'cond-line' }, e.actions.join(', '))),
+          findingsBox(e),
           h('div', null, h('div', { class: 'tm2-cap' }, 'SEEN COMING IN'), e.callerCount ? [h('p', { class: 'small', style: 'margin:0 0 4px' }, `${plural(e.callerCount, 'caller')}, ${plural(e.sessions, 'session')}${e.firstSeen ? `, first ${ago(e.firstSeen)}` : ''}. The latest:`),
             ...e.seen.map((x) => h('div', { class: 'small' }, h('span', { class: 'mono' }, cut(x.display, 90)), h('span', { class: 'muted' }, ` · ${num(x.sessions)} · ${ago(x.lastSeen)}`)))]
             : h('p', { class: 'small muted' }, e.lastUsed ? `No sign-in tied to this statement; IAM last used ${ago(e.lastUsed.at)}.` : 'Nothing in the history read.'),
-          h('div', { class: 'tm2-cap', style: 'margin-top:8px' }, 'ACTIONS'), h('code', { class: 'cond-line' }, e.actions.join(', ')),
-          e.change && h('p', { class: 'small', style: 'margin:8px 0 0' }, e.change.kind === 'weakened' ? h('b', { class: 'tm-bad' }, `${e.change.guards.join(', ')} taken off ${ago(e.change.at)}.`) : `${e.change.roleCreated ? 'The role was created' : 'This trust was added'} ${ago(e.change.at)}.`)),
+          e.change && h('p', { class: 'small', style: 'margin:8px 0 0' }, e.change.kind === 'weakened' ? h('b', { class: 'tm-bad' }, `${e.change.guards.join(', ')} taken off ${ago(e.change.at)}.`) : `${e.change.roleCreated ? 'The role was created' : 'This trust was added'} ${ago(e.change.at)}.`),
           e.idc && h('div', null, h('div', { class: 'tm2-cap' }, `WHO GETS IT · ${e.idc.permissionSet}`),
             ...e.idc.who.map((w) => h('div', { class: 'small' }, h('span', { class: 'tm2-guard' }, w.type), ' ', w.name)),
             e.idc.count > e.idc.who.length && h('p', { class: 'tiny muted' }, `and ${num(e.idc.count - e.idc.who.length)} more`)),
-          decisionsBox(e),
           (e.expected || e.expectedDue) && h('div', null, h('div', { class: 'tm2-cap' }, e.expected ? 'EXPECTED' : 'EXPECTED · REVIEW DUE'),
             h('p', { class: 'small', style: 'margin:0' }, (e.expected || e.expectedDue).note),
             h('p', { class: 'tiny muted', style: 'margin:2px 0 0' }, [e.expected?.by, e.expected?.at && ago(e.expected.at), (e.expected || e.expectedDue).reviewBy && `look again by ${String((e.expected || e.expectedDue).reviewBy).slice(0, 10)}`].filter(Boolean).join(' · ')),
-            canDecide() && h('button', { type: 'button', class: 'btn xs ghost', style: 'margin-top:4px', onClick: () => unexpect((e.expected || e.expectedDue).id) }, 'No longer expected')),
-          h('div', { class: 'row tm2-way-acts', style: 'gap:8px;margin-top:8px' }, h('a', { class: 'btn sm', href: roleHref(e) }, isGcp(e) ? (e.gcpId ? 'Open the service account' : 'Its project\'s identities') : 'Open the role'), !isGcp(e) && h('a', { class: 'btn sm', href: `#/identities/${e.roleId}?tab=history` }, 'Its history'),
+            canDecide() && h('button', { type: 'button', class: 'btn xs ghost', style: 'margin-top:4px', onClick: () => unexpect((e.expected || e.expectedDue).id) }, 'No longer expected'))),
+          h('div', { class: 'tm2-way-bar' }, h('a', { class: 'btn sm', href: roleHref(e) }, isGcp(e) ? (e.gcpId ? 'Open the service account' : 'Its project\'s identities') : 'Open the role'), !isGcp(e) && h('a', { class: 'btn sm', href: `#/identities/${e.roleId}?tab=history` }, 'Its history'),
             !e.expected && e.group !== 'service' && expectBtn({ source: e.sourceKey, sourceLabel: e.source, roles: e.role, accounts: [e.awsAccountId], ways: [e] }),
             e.type === 'aws-root' && h('a', { class: 'btn sm', href: `#/identities/${e.roleId}/trust`, title: 'Name the identities seen coming in from this account, with safety checks and approval' }, 'Specific trust draft →'))));
     };
@@ -820,7 +823,8 @@ export async function trustPage(ctx) {
   const listOf = (title, items, empty) => h('div', { class: 'tm-sect' }, h('div', { class: 'tm-sect-h' }, h('span', null, title), h('span', { class: 'mono' }, num(items.length))),
     items.length ? h('div', { class: 'tm-list' }, items) : h('p', { class: 'tiny muted', style: 'margin:4px 0' }, empty || 'none'));
   // an Identity Center role by its permission set (the full name is on hover); any long name wraps between words
-  const roleName = (name) => { const set = ssoSet(name); return set ? [...softBreaks(set), h('span', { class: 'tm2-chip', title: `IAM Identity Center permission set · ${name}` }, 'SSO')] : softBreaks(name); };
+  const roleName = (name) => { const set = ssoSet(name); if (set) return [...softBreaks(set), h('span', { class: 'tm2-chip', title: `IAM Identity Center permission set · ${name}` }, 'SSO')];
+    const sa = /^([^@]+)@[^@]+\.gserviceaccount\.com$/.exec(name || ''); return softBreaks(sa ? sa[1] : name); };
   const roleText = (name) => { const set = ssoSet(name); return set ? `${set} (SSO)` : name; };
   const item = ({ label, meta, worst, onClick, href, title }) => {
     const kids = [h('span', { class: `tm2-dot tm2-dot-${worst || 'none'}` }), h('span', { class: 'tm-item-b' }, h('span', { class: 'tm-item-l', title: title || (typeof label === 'string' ? label : null) }, label), meta && h('span', { class: 'tm-item-m', title: meta }, meta)), sevBadge(worst)];
